@@ -29,7 +29,7 @@ done
 # If not specified via flag, check existing config or prompt on first install
 if [ -z "$SELECTED_LANG" ]; then
     if [ -f "$CONFIG_FILE" ]; then
-        SAVED_LANG=$(grep -o '"lang": *"[^"]*"' "$CONFIG_FILE" 2>/dev/null | cut -d'"' -f4)
+        SAVED_LANG=$(grep -o '"lang": *"[^"]*"' "$CONFIG_FILE" 2>/dev/null | cut -d'"' -f4 || true)
         if [ "$SAVED_LANG" = "en" ]; then
             SELECTED_LANG="en"
         else
