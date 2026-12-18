@@ -1,439 +1,121 @@
-<p align="center">
-  <img src="assets/banner.svg" alt="GDE Banner" width="100%">
-</p>
+[English](README.en.md) · [Lisensi AGPL-3.0-only](LICENSE)
 
-<p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License"></a>
-  <img src="https://img.shields.io/badge/python-3.8%2B-blue.svg" alt="Python">
-  <img src="https://img.shields.io/badge/cipher-ChaCha20--Poly1305-emerald.svg" alt="Cipher">
-  <img src="https://img.shields.io/badge/protocol-MCP%20JSON--RPC-cyan.svg" alt="MCP">
-  <img src="https://img.shields.io/badge/vault-SQLite%20Local-yellow.svg" alt="Vault">
-</p>
+# GDE · Google Drive Encryption
 
-<p align="center">
-  <b>🇮🇩 Bahasa Indonesia</b> | <a href="README.en.md">🇬🇧 English</a>
-</p>
+Enkripsi file atau folder di Linux dan macOS. **`gde --local PATH` menyimpan hasil di komputer. `gde PATH` mencoba mengunggahnya ke Google Drive.** Keduanya menyimpan kunci di komputer ini.
 
-# GDE (Google Drive Encryption)
+> **Sebelum menghapus sumber**, uji pemulihan dan simpan salinan kunci terpisah. Tanpa kunci yang sesuai, file `.enc` saja tidak cukup untuk memulihkan data.
 
-CLI tool buat mengenkripsi file atau folder secara lokal sebelum di-upload ke Google Drive lewat MCP (`@piotr-agier/google-drive-mcp`).
+## Instalasi lokal
 
-Prinsipnya **zero-knowledge**: Google cuma nerima blob ciphertext acak (`gde_<label>.enc`). Kunci enkripsi dan nama asli file disimpan di vault SQLite lokal (`~/.config/gde/vault.db`). Google, atau siapa pun yang punya akses ke akun Drive, nggak bakal bisa baca isi maupun nama asli filenya.
-
----
-
-## Cara Kerja
-
-```
-[File / Folder Asli]
-       │
-       ├─ File tunggal : Baca raw bytes langsung (tanpa ZIP)
-       └─ Folder       : Kompres otomatis ke format ZIP
-       │
-       ▼
-[Enkripsi ChaCha20-Poly1305]
-  • Kunci 256-bit acak unik per file (CSPRNG)
-  • Nonce 96-bit unik
-  • Label unik (misal: gde_febb82b998aa27ca) di-bind ke AAD (anti-tamper)
-       │
-       ├─────────────────────────────────────────┐
-       ▼                                         ▼
-[Vault Lokal]                            [Google Drive]
-~/.config/gde/vault.db                   File yang ter-upload:
-• Kunci 256-bit                          gde_<label>.enc
-• Nama asli                              (Blob biner acak,
-• Tipe (File/Folder)                      tanpa metadata asli)
-• Google Drive File ID
-```
-
----
-
-## Fitur
-
-- **ChaCha20-Poly1305 (256-bit AEAD)**: standar IETF RFC 8439. Cepat, ringan di CPU, dan kebal cache-timing attack tanpa butuh akselerasi hardware AES-NI.
-- **Kunci unik per file**: tiap file dienkripsi dengan kunci 32-byte yang independen (`secrets.token_bytes(32)`). Nggak ada master key tunggal.
-- **Smart packing**: file tunggal langsung dienkripsi tanpa overhead ZIP. Folder di-zip secara rekursif dulu sebelum dienkripsi, dengan permission executable (`0755`), direktori read-only (`0555`), symlink (relatif dan absolut), dan subfolder kosong tetap dipertahankan. Ada juga proteksi Zip Slip.
-- **Anti-tampering**: label file terikat ke AAD (Additional Authenticated Data). Kalau isi file atau labelnya diubah, tag Poly1305 langsung menolak dekripsi.
-- **Vault lokal dan backup kunci**: SQLite lokal disimpan dengan permission ketat (`chmod 600`). Ada perintah `export-keys` dan `import-keys` buat backup atau migrasi kunci.
-- **Deteksi akses dan peringatan**: file atau folder yang nggak bisa dibaca (`PermissionError`) dan file khusus (FIFO/device) dideteksi lalu dilaporkan secara eksplisit. Backup parsial berakhir dengan exit code 2 kecuali kamu pakai `--allow-partial`.
-- **Tampilan proses modern**: panel ringkasan, spinner dengan waktu berjalan, progress bar saat kompres folder, tabel vault, dan hitung mundur backup berjadwal (pakai [Rich](https://github.com/Textualize/rich), opsional: `pip install rich`). Otomatis kembali ke teks biasa kalau Rich nggak terpasang, output di-pipe/cron, `NO_COLOR` diset, atau mode MCP. Catatan: upload/download Google Drive lewat MCP itu satu panggilan tanpa laporan byte, jadi tahap itu menampilkan spinner dan waktu, bukan persentase.
-- **Server MCP bawaan buat AI agent**: mendukung Model Context Protocol (`2024-11-05`) lewat stdio JSON-RPC. AI agent (Claude Desktop, Cursor, Antigravity, Cline) bisa langsung ngatur enkripsi, dekripsi, dan sinkronisasi vault.
-- **Native MCP integration**: komunikasi langsung ke runner Google Drive MCP lewat stdio JSON-RPC, jadi aman dari polusi log stdout.
-
----
-
-## Requirements
-
-- Linux atau macOS
-- Python 3.8+ (plus modul `cryptography`)
-- Node.js dan npx v18+ (buat menjalankan runner GDrive MCP)
-
----
-
-## Setup Google Drive MCP
-
-GDE pakai runner MCP dari `@piotr-agier/google-drive-mcp` buat upload dan download ke Google Drive. Langkah di bawah ini mengikuti [setup guide resmi package-nya](https://github.com/piotr-agier/google-drive-mcp/blob/master/docs/setup.md).
-
-### 1. Bikin Project di Google Cloud Console
-
-1. Buka [Google Cloud Console](https://console.cloud.google.com/).
-2. Klik **Select a project** > **New Project**.
-3. Kasih nama project (misal: `gde-vault`), lalu buat.
-
-### 2. Aktifkan API yang Dibutuhkan
-
-1. Buka **APIs & Services** > **Library**.
-2. Cari dan aktifkan (**Enable**) API berikut satu per satu:
-   - **Google Drive API**
-   - **Google Docs API**
-   - **Google Sheets API**
-   - **Google Slides API**
-   - **Google Calendar API**
-3. Tunggu tiap API selesai aktif sebelum lanjut ke langkah berikutnya.
-
-### 3. Konfigurasi OAuth Consent Screen
-
-1. Buka **APIs & Services** > **OAuth consent screen**.
-2. Di bagian **Branding**, isi kolom wajibnya:
-   - App name: misalnya `GDE Vault MCP`
-   - User support email: email Google kamu
-   - Developer contact email: email Google kamu
-3. Di bagian **Audience**:
-   - Pilih **External** (atau **Internal** kalau kamu pakai Google Workspace).
-   - Tambahkan email Google kamu ke daftar **Test users** (wajib jika status masih Testing).
-4. Di bagian **Data Access**, tambahkan scope yang direkomendasikan dokumentasi resminya:
-   - `https://www.googleapis.com/auth/drive.file`
-   - `https://www.googleapis.com/auth/documents`
-   - `https://www.googleapis.com/auth/spreadsheets`
-   - `https://www.googleapis.com/auth/presentations`
-   - `https://www.googleapis.com/auth/drive`
-   - `https://www.googleapis.com/auth/drive.readonly`
-   - `https://www.googleapis.com/auth/calendar`
-   - `https://www.googleapis.com/auth/calendar.events`
-5. Simpan konfigurasinya.
-
-> **Tips Token Awet (Bebas Expire 7 Hari):**
-> Google punya kebijakan bahwa app berstatus **Testing** refresh token-nya hangus tiap 7 hari. Supaya kamu nggak perlu login ulang tiap minggu, klik tombol **"Publish App"** di halaman OAuth consent screen agar statusnya jadi **In production**. Karena ini dipakai pribadi, kamu nggak perlu verifikasi verifikasi publik dari Google.
-
-### 4. Bikin OAuth 2.0 Client ID
-
-1. Buka **APIs & Services** > **Credentials**.
-2. Klik **Create Credentials** > **OAuth client ID**.
-3. Pilih Application type: **Desktop app** (penting banget!).
-   > **Kenapa harus Desktop app?** Tipe ini otomatis menerima redirect callback dinamis ke loopback lokal `http://127.0.0.1:<port>/oauth2callback` tanpa perlu daftarin URI manual. Kalau kamu salah pilih *Web application*, otorisasi bakal gagal dengan error `redirect_uri_mismatch`.
-4. Kasih nama (misal: `GDE Client`), lalu klik **Create**.
-5. Download file JSON kredensialnya.
-
-Cukup Client ID saja yang dibutuhkan, client secret nggak wajib. File JSON hasil download dipakai apa adanya, nggak perlu diedit.
-
-### 5. Simpan Kredensial MCP
-
-Server nyari file bernama `gcp-oauth.keys.json`. Buat folder konfigurasinya, lalu salin file JSON yang tadi di-download dengan nama itu:
-
-```bash
-mkdir -p ~/.config/google-drive-mcp
-cp /path/ke/credentials.json ~/.config/google-drive-mcp/gcp-oauth.keys.json
-```
-
-Urutan lokasi yang dicek server (yang pertama ketemu langsung dipakai):
-
-1. Path di environment variable `GOOGLE_DRIVE_OAUTH_CREDENTIALS`, kalau diset.
-2. `~/.config/google-drive-mcp/gcp-oauth.keys.json` (lokasi rekomendasi; jika `XDG_CONFIG_HOME` ada, dia menggantikan `~/.config`).
-3. Root project, sebagai fallback lama (kurang reliabel kalau dijalankan lewat `npx`).
-
-Kalau file nggak ketemu di ketiga lokasi itu, server berhenti dengan pesan `OAuth credentials not found`.
-
-### 6. Login dan Otorisasi Akun
-
-Jalankan perintah otorisasi di terminal:
-
-```bash
-npx -y @piotr-agier/google-drive-mcp auth
-```
-
-Browser bakal terbuka otomatis buat konfirmasi izin akses Google Drive. Setelah disetujui, token tersimpan di `~/.config/google-drive-mcp/tokens.json` dengan permission aman (`0600`).
-
-> - **Port bentrok?** Secara default server mencoba port `3000–3004`. Kalau port itu lagi dipakai (misal dev server React/Vite), ganti port awal lewat env var: `export GOOGLE_DRIVE_MCP_AUTH_PORT=3100`.
-> - **Jangan commit** file kredensial (`gcp-oauth.keys.json`) maupun `tokens.json` ke repo mana pun.
-
----
-
-## Instalasi GDE
-
-Clone repo, lalu jalankan skrip installernya:
+Siapkan Git, Python 3 dengan `venv` dan pip (contoh diuji dengan Python 3.12). Node.js dan akun Google hanya diperlukan untuk Drive. Jalankan sebagai pengguna biasa.
 
 ```bash
 git clone https://github.com/ZanderoDev/gde.git
 cd gde
-./install.sh
+bash install.sh --lang=id
+export PATH="$HOME/.local/bin:$PATH"
+gde --version
 ```
 
-Skrip installer otomatis:
+Installer menjalankan tes sebelum mengganti perintah `gde` dan `egd` di `~/.local/bin`. Python dan dependensi GDE berada di `~/.local/share/gde/venv`. Tambahkan baris `export PATH` ke `~/.bashrc` atau `~/.zshrc` jika terminal baru belum mengenali `gde`.
 
-- Ngecek Python 3 dan Node.js/npx.
-- Menginstal dependensi `cryptography`.
-- Memasang binary ke `~/.local/bin/gde` dan symlink `egd`.
-- Menjalankan crypto self-test.
-
-> Pastikan `~/.local/bin` udah ada di `$PATH`. Kalau belum, tambahkan ke `~/.bashrc` atau `~/.zshrc`:
->
-> ```bash
-> export PATH="$HOME/.local/bin:$PATH"
-> ```
-
----
-
-## Cara Pakai
-
-### Enkripsi dan Upload File Tunggal
+## Uji pemulihan tanpa Google
 
 ```bash
-gde dokumen.md
-gde database.sqlite
+(
+  set -e
+  cd "$(mktemp -d)"
+  printf 'GDE test\n' > demo.txt
+  gde --local demo.txt
+  mkdir restore
+  cd restore
+  gde decrypt ../demo.txt.enc
+  cmp ../demo.txt demo.txt && echo OK
+)
 ```
 
-File dienkripsi langsung dari raw bytes (tanpa ZIP), kuncinya masuk ke vault lokal, lalu di-upload ke GDrive sebagai `gde_<label>.enc`.
+`OK` berarti isi identik. Tes ini menambah satu entri vault. Hasil enkripsi dan pemulihan CLI masuk ke **direktori kerja saat ini**. Jalankan dari luar folder sumber agar backup berikutnya tidak menyertakan backup sebelumnya.
 
-### Enkripsi dan Upload Folder
+## Kunci dan migrasi
+
+- `~/.config/gde/vault.db` menyimpan kunci, nama, lokasi sumber, ukuran dan ID Drive dalam SQLite tanpa enkripsi tambahan. Lindungi akun dan disk lokal.
+- `gde export-keys` membuat `~/.config/gde/vault-backup-*.json` (0600). **JSON berisi kunci terbuka.** Pindahkan ke media terenkripsi terpisah setelah setiap backup baru. Jangan masukkan ke Git atau folder sinkronisasi.
+- Di mesin baru, jalankan `gde import-keys /path/keys.json` dari sumber tepercaya. Label yang sudah ada dilewati. Gunakan `gde decrypt /path/data.enc` atau login kembali ke Drive dan gunakan `gde download LABEL`.
+- Menimpa `.enc` mempertahankan kunci lama di vault. Simpan salinan file lama jika kamu masih memerlukan isinya.
+
+## Google Drive (opsional)
+
+1. Pasang Node.js LTS (runner mendokumentasikan 18+) dan cek `node -v` serta `npx -v`. Ikuti [panduan runner](https://github.com/piotr-agier/google-drive-mcp/blob/master/docs/setup.md) untuk konfigurasi OAuth dan scope.
+2. Di [Google Cloud](https://console.cloud.google.com/), buat proyek dan aktifkan API Drive, Docs, Sheets, Slides dan Calendar sesuai panduan runner. Konfigurasikan layar persetujuan dan tambahkan akun uji jika diperlukan.
+3. Buat OAuth client **Desktop app**. Unduh JSON, ganti path contoh di bawah dan selesaikan login di browser.
 
 ```bash
-gde ~/Dokumen
+mkdir -p "$HOME/.config/google-drive-mcp"
+install -m 600 /path/client.json "$HOME/.config/google-drive-mcp/gcp-oauth.keys.json"
+npx -y @piotr-agier/google-drive-mcp@2.15.0 auth
 ```
 
-Folder otomatis di-pack ke ZIP secara rekursif, dienkripsi, lalu di-upload ke GDrive.
-
-### List File dan Download Interaktif
+Uji dengan data contoh. Setelah upload, pilih ID lokal atau label dari `gde list` dan pulihkan di folder kosong.
 
 ```bash
+printf 'Drive test\n' > drive-test.txt
+gde drive-test.txt
 gde list
 ```
 
-Tampilan tabelnya:
+`gde download 1` memakai ID vault 1 sebagai contoh. Tanpa ID Drive, CLI mencari salinan lokal berdasarkan nama atau label. Untuk lokasi lain gunakan `gde decrypt` dengan path lengkap.
 
-```text
-=== DAFTAR FILE ENCRYPTED GOOGLE DRIVE (GDE) ===
-No   Nama                      Tipe     Ukuran       GDrive ID            Waktu
--------------------------------------------------------------------------------------
-1    Dokumen                   Folder   12.40 MB     1xK9qLm7P_...        2026-10-26 16:30:10
-2    dokumen.md                File     4.20 KB      1aZ3pQr8S_...        2026-10-26 18:44:12
--------------------------------------------------------------------------------------
+## Operasi harian
 
-Masukkan No file untuk download & restore (atau 'q' keluar): 2
-```
+| Perintah | Perilaku |
+|---|---|
+| `gde --local ~/Documents --time 12h` | Langsung mulai, lalu ulangi selama proses hidup. Ctrl+C untuk berhenti. |
+| `gde ~/Documents -t 7d` | Backup berkala ke Drive. Satuan interval tersedia `s m h d y`. |
+| `gde set-lang en` | Simpan `en` atau `id` di config.json. `gde --lang id --help` hanya sekali. |
+| `--force`, `-f` | Lewati konfirmasi penimpaan. Pulihkan ke folder kosong terlebih dahulu. |
 
-Tinggal ketik nomor filenya. GDE bakal download blob dari GDrive, ambil kunci dari vault lokal, verifikasi integritas, lalu ekstrak atau tulis file aslinya ke direktori kerja saat ini.
+Setiap siklus lokal membuat `nama.YYYYMMDD_HHMMSS.acak.enc`. Tautan `nama.enc` menunjuk ke hasil terakhir yang dianggap sukses. Jika nama itu sudah dipakai file biasa atau tautan dengan pola lain, GDE memperingatkan dan membiarkannya. Bersihkan versi lama secara manual.
 
-### Download Langsung (Non-interaktif)
+## Arsitektur dan batasan
 
-Bisa langsung dipanggil pakai nomor ID atau label:
+File tunggal diproses langsung. Folder menjadi ZIP sementara yang menyimpan symlink, direktori kosong dan mode Unix. Installer memasang PyCryptodomex untuk memproses data per blok 1 MiB. Pemulihan memerlukan ruang disk untuk salinan sementara yang belum terenkripsi. GDE memeriksa tag sebelum menulis hasil ke tujuan. Instalasi lama dengan `cryptography` saja masih membaca seluruh data ke RAM.
 
-```bash
-gde download 1
-# atau
-gde download gde_febb82b998aa27ca
-```
+Setiap hasil memakai ChaCha20-Poly1305 dengan kunci acak 32 byte dan label sebagai AAD. Format berikut memakai ukuran dalam byte. Pembaca juga menerima `EGD1`.
 
-### Backup Berjadwal Otomatis (`--time` / `-t`)
+`GDE1 (4) | N (1) | label (N) | nonce (12) | ciphertext | tag (16)`
 
-Backup folder atau file secara berkala. GDE menjalankan siklus pertama langsung, lalu mengulanginya sesuai interval yang kamu tentukan.
+Label baru berupa `gde_` + 16 digit hex (20 byte). Drive menerima `<label>.enc` melalui `uploadFile` dan mengembalikannya lewat `downloadFile`. Ukuran, waktu dan label tetap terlihat. GDE menjalankan runner npm versi 2.15.0 dengan hak akses pengguna lokal.
 
-Format durasi yang didukung:
+## MCP untuk agen (opsional)
 
-- `s`: detik (seconds)
-- `m`: menit (minutes)
-- `h`: jam (hours)
-- `d`: hari (days)
-- `y`: tahun (years)
-
-Bisa juga dikombinasikan, misalnya `1d12h` atau `1h30m`.
-
-```bash
-# Backup folder Dokumen ke Google Drive otomatis setiap 24 jam
-gde ~/Dokumen --time 24h
-
-# Backup folder ke Google Drive setiap 7 hari
-gde ~/Dokumen -t 7d
-
-# Backup folder ke Google Drive setiap 1 tahun
-gde ~/ArsipTahunan --time 1y
-
-# Backup mode lokal setiap 12 jam
-gde --local ~/Dokumen -t 12h
-
-# Testing interval cepat (misal: setiap 30 detik)
-gde ~/Dokumen --time 30s
-```
-
-> Tekan `Ctrl+C` kapan aja buat menghentikan penjadwal backup.
-
-### Mode Offline / Enkripsi Lokal Saja
-
-Kalau cuma mau enkripsi lokal tanpa upload ke GDrive:
-
-```bash
-gde --local rahasia.txt
-```
-
-File terenkripsi disimpan di folder aktif sebagai `rahasia.txt.enc`.
-
-### Dekripsi File Lokal
-
-Buat mendekripsi file `.enc` yang ada di mesinmu:
-
-```bash
-gde decrypt rahasia.txt.enc
-```
-
-GDE otomatis baca label di header file, ambil kunci yang cocok dari vault lokal, lalu memulihkan file atau folder aslinya.
-
-### Backup dan Restore Kunci Vault
-
-Semua kunci disimpan di database lokal `vault.db`. Kamu bisa mengekspor daftar kunci ke file JSON cadangan (dibuat dengan permission ketat `chmod 600`):
-
-```bash
-# Export semua kunci vault ke file JSON (disimpan atomic 0600)
-gde export-keys cadangan-kunci.json
-
-# Import kunci dari file backup JSON ke mesin baru
-gde import-keys cadangan-kunci.json
-```
-
-> **Catatan:** file export berisi kunci plaintext. Simpan di media yang aman (misalnya drive terenkripsi/LUKS).
-
-### Pengaturan Bahasa / Language Settings (`set-lang` & `--lang`)
-
-GDE mendukung dua bahasa: **Bahasa Indonesia (ID)** dan **English (EN)**.
-
-Pas pertama kali menjalankan `./install.sh`, installer nawarin pilihan bahasa dan menyimpannya ke konfigurasi lokal. Bahasanya bisa kamu ganti kapan aja:
-
-```bash
-# Ubah bahasa tampilan default ke English
-gde set-lang en
-
-# Ubah kembali ke Bahasa Indonesia
-gde set-lang id
-
-# Override bahasa per-perintah
-gde --lang en list
-```
-
-### Integrasi AI Agent via MCP (Model Context Protocol)
-
-GDE punya server MCP bawaan berstandar JSON-RPC 2.0 lewat stdio (`gde mcp`). Dengan ini, asisten AI atau coding agent (Claude Desktop, Cursor, Antigravity, Cline, Windsurf) bisa memakai enkripsi, dekripsi, dan sinkronisasi Google Drive langsung sebagai **native tools**.
-
-#### 1. Konfigurasi Claude Desktop (`claude_desktop_config.json`)
-
-Tambahkan blok ini ke file konfigurasi Claude Desktop (`~/.config/Claude/claude_desktop_config.json` di Linux, atau `~/Library/Application Support/Claude/claude_desktop_config.json` di macOS):
+Server stdio ini terpisah dari runner Drive. Ganti path absolut sesuai hasil `command -v gde`.
 
 ```json
 {
   "mcpServers": {
     "gde": {
-      "command": "gde",
-      "args": ["mcp"]
+      "command": "/home/user/.local/bin/gde",
+      "args": ["mcp", "--readonly"]
     }
   }
 }
 ```
 
-> Kalau binary `gde` ada di path khusus, tulis path lengkapnya, misalnya `"/home/username/.local/bin/gde"`.
+Mode `--readonly` hanya menyediakan `gde_list` dan `gde_status`. Keduanya dapat menampilkan metadata. Mode biasa juga menyediakan `gde_encrypt`, `gde_decrypt`, `gde_download` dan `gde_import_keys`. Ekspor `gde_export_keys` hanya tersedia di mode biasa jika `GDE_MCP_ALLOW_EXPORT=1`. Batasi path dengan `GDE_ALLOWED_ROOTS` (pemisah `:`) dan gunakan klien tepercaya.
 
-#### 2. Konfigurasi Cursor / Generic MCP Client
+## Update dan diagnosis
 
-Di Cursor, buka Settings > Features > MCP Servers, lalu buat konfigurasi baru:
-
-- **Type**: `command`
-- **Command**: `gde mcp`
-
-#### 3. Daftar Tools yang Tersedia buat AI Agent
-
-| Nama Tool | Deskripsi | Argumen Utama |
-|---|---|---|
-| `gde_encrypt` | Enkripsi file/folder ke format ChaCha20-Poly1305. Bisa di-upload ke GDrive atau disimpan lokal. | `path` (string, wajib), `local_only` (bool), `allow_partial` (bool) |
-| `gde_decrypt` | Dekripsi file `.enc` lokal menggunakan kunci dari vault SQLite. | `enc_path` (string, wajib), `dest_dir` (string), `force` (bool), `key_hex` (string) |
-| `gde_list` | Ambil daftar seluruh file dan folder terenkripsi yang ada di vault. | *(tanpa argumen)* |
-| `gde_download` | Unduh file terenkripsi dari Google Drive (atau cari di lokal) lalu langsung pulihkan ke disk. | `item_id_or_label` (string, wajib), `dest_dir` (string), `force` (bool) |
-| `gde_status` | Cek status server GDE: direktori vault, jumlah entri, dan konektivitas token Google Drive. | *(tanpa argumen)* |
-| `gde_export_keys` | Ekspor seluruh kunci vault ke file backup JSON (dibuat dengan permission ketat `0600`). | `out_path` (string, opsional) |
-| `gde_import_keys` | Impor kunci vault dari file backup JSON dengan validasi sanitasi path. | `in_path` (string, wajib) |
-
-Contoh prompt ke AI agent:
-
-- *"Tolong amankan folder proyek ini pakai tool gde_encrypt dengan opsi local_only."*
-- *"Cek apakah ada file backup terbaru di vault dengan gde_list."*
-- *"Dekripsi file laporan.pdf.enc ke folder ./restored."*
-
----
-
-### Opsi Tambahan
-
-#### 1. Timpa File Otomatis (`--force` / `-f`)
-
-Secara default, GDE minta konfirmasi `[y/N]` sebelum menimpa file atau folder yang udah ada di disk. Buat eksekusi otomatis tanpa prompt (misal di script atau cron), tambahkan flag `--force` atau `-f`:
+Cadangkan kunci dan hentikan jadwal serta server MCP. Jalankan dari repo lalu mulai ulang proses setelah tes lulus.
 
 ```bash
-gde download 1 --force
-gde decrypt dokumen.md.enc -f
-```
-
-#### 2. Abaikan Berkas yang Nggak Terbaca (`--allow-partial`)
-
-Kalau sebuah folder berisi file atau subdirektori yang nggak bisa dibaca (misalnya permission `000` atau milik root), GDE menampilkan daftar file tersebut lalu berhenti dengan **exit code 2**, supaya script atau cron tahu backup-nya nggak 100% lengkap. Buat tetap memproses folder itu dan mengabaikan entri yang nggak terbaca (exit code 0):
-
-```bash
-gde ~/Proyek --allow-partial
-```
-
-### Jalankan Self-Test
-
-Buat ngecek fungsi enkripsi, permission zip, dan deteksi tampering di sistemmu:
-
-```bash
+git pull --ff-only
+bash install.sh
 gde test
 ```
 
----
+- **Exit 2** · Backup sekali jalan melewati item. Periksa peringatan. `--allow-partial` mengubah status menjadi 0 tanpa memulihkan item yang dilewati.
+- **Upload gagal** · CLI mencoba menyimpan `.enc` lokal dan keluar dengan kode 1. Cek file dan Drive sebelum mengulang. Keberadaan `tokens.json` hanya menunjukkan ada file token. `gde test` tidak memverifikasi OAuth.
+- **Kunci tidak ditemukan** · Periksa akun pengguna dan impor ekspor terbaru. Dekripsi lokal juga bisa meminta kunci hex 64 karakter secara interaktif.
 
-## Format Biner File (`.enc`)
-
-```
-+---------------+-------------------+---------------------+----------------+--------------------+----------------+
-|  MAGIC (4B)   | Label_Len (1 Byte)|  Label ID (N Bytes) | Nonce (12 Byte)| Ciphertext (VarLen)| Auth Tag (16B) |
-|    "GDE1"     |        0x10       | "gde_febb82b998..." |  Random Bytes  |   Encrypted Data   |  Poly1305 MAC  |
-+---------------+-------------------+---------------------+----------------+--------------------+----------------+
-```
-
----
-
-## Troubleshooting
-
-- **Error token revoked/expired:** jalankan ulang otorisasi akunnya:
-
-  ```bash
-  npx -y @piotr-agier/google-drive-mcp auth
-  ```
-
-  Kalau OAuth consent screen-mu masih berstatus **Testing**, refresh token dari Google kedaluwarsa setelah 7 hari, jadi kamu perlu login ulang tiap seminggu. Di status **In production**, refresh token umumnya nggak kedaluwarsa kecuali di-revoke atau lama nggak dipakai.
-- **`OAuth credentials not found`:** file `gcp-oauth.keys.json` belum ada di lokasi yang dicek server. Cek lagi [langkah 5](#5-simpan-kredensial-mcp).
-- **Error `redirect_uri_mismatch`:** ini terjadi kalau saat membuat kredensial di Google Cloud Console kamu memilih *Web application* alih-alih *Desktop app*. Solusinya: buat OAuth Client ID baru dengan tipe **Desktop app**, download file JSON-nya, lalu ganti `gcp-oauth.keys.json`.
-- **Port callback bentrok (`EADDRINUSE`):** secara default server otorisasi memakai port 3000–3004. Kalau port itu lagi dipakai dev server lokal, pindahkan port awal:
-  ```bash
-  export GOOGLE_DRIVE_MCP_AUTH_PORT=3100
-  npx -y @piotr-agier/google-drive-mcp auth
-  ```
-- **Command `gde` nggak ketemu:** tambahkan path bin lokal ke konfigurasi shell:
-
-  ```bash
-  echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
-  ```
-- **Error modul `cryptography`:** install modulnya lewat pip:
-
-  ```bash
-  pip3 install --user cryptography
-  ```
-
----
-
-## Lisensi
-
-[MIT License](LICENSE) © 2026 ZanderoDev
+Copyright © 2026 Zandero · [AGPL-3.0-only](LICENSE)

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Zandero
+# SPDX-License-Identifier: AGPL-3.0-only
 """
 gde - Google Drive Encryption CLI
 Local encryption (ChaCha20-Poly1305) + local key vault + Google Drive MCP.
@@ -696,7 +698,7 @@ class GDriveMCP:
     def start(self):
         try:
             self.proc = subprocess.Popen(
-                ["npx", "-y", "@piotr-agier/google-drive-mcp"],
+                ["npx", "-y", "@piotr-agier/google-drive-mcp@2.15.0"],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -887,16 +889,18 @@ def compress_directory(src_dir, out_zip, on_file=None):
                     zf.writestr(zinfo, link_target)
                 elif stat.S_ISREG(st.st_mode):
                     try:
-                        with open(full_p, "rb") as fp:
-                            data = fp.read()
+                        fp = open(full_p, "rb")
                     except OSError as e:
                         unreadable.append((str(full_p), str(e)))
                         continue
-                    zinfo = zipfile.ZipInfo(rel_p)
-                    zinfo.create_system = 3  # Unix
-                    zinfo.external_attr = (st.st_mode & 0xFFFF) << 16
-                    zinfo.compress_type = zipfile.ZIP_DEFLATED
-                    zf.writestr(zinfo, data)
+                    with fp:
+                        zinfo = zipfile.ZipInfo(rel_p)
+                        zinfo.create_system = 3
+                        zinfo.external_attr = (st.st_mode & 0xFFFF) << 16
+                        zinfo.compress_type = zipfile.ZIP_DEFLATED
+                        zinfo.file_size = st.st_size
+                        with zf.open(zinfo, "w") as entry:
+                            shutil.copyfileobj(fp, entry, length=1024 * 1024)
                 else:
                     special_files.append(str(full_p))
 
@@ -961,7 +965,7 @@ def extract_zip_faithful(zip_path, dest_dir):
                     continue
 
                 target_path.parent.mkdir(parents=True, exist_ok=True)
-                file_data = zf.read(member)
+
 
                 # Hard link defense: ekstrak ke file sementara baru, lalu ganti secara atomik dengan os.replace
                 tmp_out = target_path.parent / f".tmp_ext_{secrets.token_hex(6)}"
@@ -969,7 +973,8 @@ def extract_zip_faithful(zip_path, dest_dir):
                 fd = os.open(str(tmp_out), os.O_WRONLY | os.O_CREAT | os.O_EXCL, file_perm)
                 try:
                     with open(fd, "wb", closefd=False) as fp:
-                        fp.write(file_data)
+                        with zf.open(member) as source:
+                            shutil.copyfileobj(source, fp, length=1024 * 1024)
                         fp.flush()
                         os.fsync(fd)
                     os.replace(tmp_out, target_path)
@@ -1036,10 +1041,73 @@ def decrypt_data(enc_bytes, key):
     offset += label_len
     nonce = enc_bytes[offset:offset + 12]
     offset += 12
-    ct = enc_bytes[offset:]
+    ct = memoryview(enc_bytes)[offset:]
 
     cipher = ChaCha20Poly1305(key)
     return cipher.decrypt(nonce, ct, associated_data=label.encode("utf-8")), label
+
+
+try:
+    from Cryptodome.Cipher import ChaCha20_Poly1305
+except ImportError:
+    ChaCha20_Poly1305 = None  # Legacy installs with only cryptography.
+
+CHUNK = 1024 * 1024
+
+
+def encrypt_path(source, output, label):
+    if ChaCha20_Poly1305 is None:
+        blob, key = encrypt_data(source.read_bytes(), label)
+        output.write_bytes(blob)
+        return key
+
+    key, nonce = secrets.token_bytes(32), secrets.token_bytes(12)
+    aad = label.encode("utf-8")
+    cipher = ChaCha20_Poly1305.new(key=key, nonce=nonce)
+    cipher.update(aad)
+    with source.open("rb") as src, output.open("wb") as dst:
+        dst.write(MAGIC_GDE + bytes([len(aad)]) + aad + nonce)
+        for block in iter(lambda: src.read(CHUNK), b""):
+            dst.write(cipher.encrypt(block))
+        dst.write(cipher.digest())
+    return key
+
+
+def decrypt_path(source, key, staging):
+    """Keep provisional plaintext private until tag verification succeeds."""
+    if ChaCha20_Poly1305 is None:
+        data, label = decrypt_data(source.read_bytes(), key)
+        staging.write(data)
+    else:
+        with source.open("rb") as src:
+            header = src.read(5)
+            if len(header) != 5 or header[:4] not in (MAGIC_GDE, MAGIC_EGD):
+                raise ValueError("Invalid GDE header")
+            aad = src.read(header[4])
+            label = aad.decode("utf-8")
+            nonce = src.read(12)
+            if len(nonce) != 12:
+                raise InvalidTag
+            cipher = ChaCha20_Poly1305.new(key=key, nonce=nonce)
+            cipher.update(aad)
+            remaining = os.fstat(src.fileno()).st_size - src.tell() - 16
+            if remaining < 0:
+                raise InvalidTag
+            while remaining:
+                block = src.read(min(CHUNK, remaining))
+                if not block:
+                    raise InvalidTag
+                staging.write(cipher.decrypt(block))
+                remaining -= len(block)
+            tag = src.read(17)
+            if len(tag) != 16:
+                raise InvalidTag
+            try:
+                cipher.verify(tag)
+            except ValueError as exc:
+                raise InvalidTag from exc
+    staging.seek(0)
+    return label
 
 
 def confirm_overwrite(dest_path, force=False):
@@ -1141,23 +1209,14 @@ def _cmd_encrypt_impl(target, is_dir, conn, local_only=False, force=False, allow
                 if len(unreadable_items) > 5:
                     print(f"    {C.GRAY}{t('and_more_entries', count=len(unreadable_items) - 5)}{C.RESET}")
 
-            with open(zip_path, "rb") as f:
-                raw_bytes = f.read()
-        else:
-            try:
-                with step(t("encrypt_single")):
-                    with open(target, "rb") as f:
-                        raw_bytes = f.read()
-            except OSError as e:
-                log_err(t("stat_error", target=target, err=e))
-                if exit_on_error:
-                    sys.exit(1)
-                return 1
-
-        with step(t("encrypting_cipher")):
-            enc_bytes, key = encrypt_data(raw_bytes, label)
-            with open(temp_enc, "wb") as f:
-                f.write(enc_bytes)
+        try:
+            with step(t("encrypting_cipher")):
+                key = encrypt_path(zip_path if is_dir else target, temp_enc, label)
+        except (OSError, ValueError) as exc:
+            log_err(t("stat_error", target=target, err=exc))
+            if exit_on_error:
+                sys.exit(1)
+            return 1
 
         created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -1168,18 +1227,6 @@ def _cmd_encrypt_impl(target, is_dir, conn, local_only=False, force=False, allow
                 if exit_on_error:
                     sys.exit(1)
                 return 1
-
-            old_label = None
-            if out_enc.exists() and not os.path.islink(out_enc):
-                try:
-                    with open(out_enc, "rb") as old_fp:
-                        old_header = old_fp.read(260)
-                        if len(old_header) >= 5 and old_header[:4] in (MAGIC_GDE, MAGIC_EGD):
-                            l_len = old_header[4]
-                            if len(old_header) >= 5 + l_len:
-                                old_label = old_header[5:5 + l_len].decode("utf-8", errors="ignore")
-                except Exception:
-                    pass
 
             # Simpan kunci ke DB lokal TERLEBIH DAHULU sebelum menyalin file keluar
             conn.execute(
@@ -1192,9 +1239,6 @@ def _cmd_encrypt_impl(target, is_dir, conn, local_only=False, force=False, allow
             try:
                 # Bug #1: Salin secara atomik agar tidak menimpa inode hardlink yang ada
                 atomic_copy_file(temp_enc, out_enc, mode=0o644)
-                if old_label and old_label != label:
-                    conn.execute("DELETE FROM vault WHERE label = ? AND drive_file_id IS NULL", (old_label,))
-                    conn.commit()
             except Exception as e:
                 conn.execute("DELETE FROM vault WHERE label = ?", (label,))
                 conn.commit()
@@ -1205,7 +1249,7 @@ def _cmd_encrypt_impl(target, is_dir, conn, local_only=False, force=False, allow
 
             if not ui_panel(t("ui_result"), [
                 (t("ui_output"), f"{C.BOLD}{C.GREEN}{out_enc}{C.RESET}"),
-                (t("ui_enc_size"), fmt_size(len(enc_bytes))),
+                (t("ui_enc_size"), fmt_size(temp_enc.stat().st_size)),
                 (t("ui_vault"), f"{C.DIM}{DB_PATH}{C.RESET}"),
             ], "green"):
                 log_success(t("save_local_success", path=f"{C.BOLD}{C.GREEN}{out_enc}{C.RESET}"))
@@ -1266,7 +1310,7 @@ def _cmd_encrypt_impl(target, is_dir, conn, local_only=False, force=False, allow
             (t("ui_dest"), "Google Drive (MCP)"),
             (t("ui_drive_id"), f"{C.GREEN}{drive_file_id}{C.RESET}"),
             (t("ui_label"), f"{C.GREEN}{label}{C.RESET}"),
-            (t("ui_enc_size"), fmt_size(len(enc_bytes))),
+            (t("ui_enc_size"), fmt_size(temp_enc.stat().st_size)),
             (t("ui_vault"), f"{C.DIM}{DB_PATH}{C.RESET}"),
         ], "green"):
             log_success(t("key_and_metadata_saved", path=f"{C.DIM}{DB_PATH}{C.RESET}"))
@@ -1304,7 +1348,7 @@ def run_scheduled_backup(path_str, interval_seconds, local_only=False, force=Fal
     log_info(t("sched_ctrl_c"))
 
     cycle = 1
-    effective_force = True if force or not sys.stdin.isatty() else force
+
 
     while True:
         now_dt = datetime.now()
@@ -1322,13 +1366,13 @@ def run_scheduled_backup(path_str, interval_seconds, local_only=False, force=Fal
         custom_out = None
         if local_only:
             ts_compact = now_dt.strftime("%Y%m%d_%H%M%S")
-            custom_out = f"{target.name}.{ts_compact}.enc"
+            custom_out = f"{target.name}.{ts_compact}.{secrets.token_hex(4)}.enc"
 
         try:
             ret = cmd_encrypt(
                 path_str,
                 local_only=local_only,
-                force=effective_force,
+                force=force,
                 allow_partial=allow_partial,
                 exit_on_error=False,
                 output_filename=custom_out
@@ -1337,11 +1381,15 @@ def run_scheduled_backup(path_str, interval_seconds, local_only=False, force=Fal
                 if local_only and custom_out:
                     latest_link = Path.cwd() / f"{target.name}.enc"
                     try:
-                        if latest_link.exists() or os.path.islink(latest_link):
-                            latest_link.unlink()
-                        os.symlink(custom_out, str(latest_link))
-                    except Exception:
-                        pass
+                        if latest_link.is_symlink():
+                            previous = os.readlink(latest_link)
+                            pattern = re.escape(target.name) + r"\.\d{8}_\d{6}(?:\.[0-9a-f]{8})?\.enc"
+                            if re.fullmatch(pattern, previous):
+                                latest_link.unlink()
+                        # symlink() refuses to replace existing files and unrelated links.
+                        latest_link.symlink_to(custom_out)
+                    except OSError as exc:
+                        log_warn(f"{latest_link}: {exc}")
                 log_success(t("sched_cycle_success", cycle=cycle))
             elif ret == 2:
                 log_warn(t("sched_cycle_warn", cycle=cycle))
@@ -1349,9 +1397,6 @@ def run_scheduled_backup(path_str, interval_seconds, local_only=False, force=Fal
                 log_err(t("sched_cycle_fail", cycle=cycle))
         except Exception as e:
             log_err(f"Cycle #{cycle} error: {e}")
-
-        # In scheduled mode, subsequent local backups force overwrite to avoid hanging on prompt
-        effective_force = True
 
         next_time = datetime.fromtimestamp(datetime.now().timestamp() + interval_seconds)
         next_time_str = next_time.strftime("%Y-%m-%d %H:%M:%S")
@@ -1383,7 +1428,7 @@ def cmd_decrypt_file(enc_path_str, dest_dir=".", force=False, conn_override=None
 
     log_info(t("reading_enc", name=f"{C.BOLD}{enc_path.name}{C.RESET}"))
     with open(enc_path, "rb") as f:
-        enc_data = f.read()
+        enc_data = f.read(288)
 
     if len(enc_data) < 5:
         log_err(t("enc_too_short"))
@@ -1434,75 +1479,73 @@ def cmd_decrypt_file(enc_path_str, dest_dir=".", force=False, conn_override=None
         name = enc_path.stem
         is_dir = 0
 
-    try:
-        with step(t("decrypting_with_key"), plain=False):
-            dec_bytes, extracted_label = decrypt_data(enc_data, key)
-            if extracted_label != label:
-                raise ValueError("Label mismatch tag")
-    except InvalidTag:
-        log_err(t("decrypt_invalid_tag"))
-        sys.exit(1)
-    except Exception as e:
-        log_err(t("decrypt_err", err=e))
-        sys.exit(1)
+    with tempfile.TemporaryFile() as staging:
+        try:
+            with step(t("decrypting_with_key"), plain=False):
+                extracted_label = decrypt_path(enc_path, key, staging)
+                if extracted_label != label:
+                    raise ValueError("Label mismatch tag")
+        except InvalidTag:
+            log_err(t("decrypt_invalid_tag"))
+            sys.exit(1)
+        except Exception as e:
+            log_err(t("decrypt_err", err=e))
+            sys.exit(1)
 
-    # Sanitasi ketat nama file (cegah path traversal)
-    safe_name = Path(name).name
-    if not safe_name or safe_name in (".", ".."):
-        safe_name = f"{label}.restored"
+        # Sanitasi ketat nama file (cegah path traversal)
+        safe_name = Path(name).name
+        if not safe_name or safe_name in (".", ".."):
+            safe_name = f"{label}.restored"
 
-    base_dest_dir = Path(dest_dir).resolve()
-    dest = base_dest_dir / safe_name
+        base_dest_dir = Path(dest_dir).resolve()
+        dest = base_dest_dir / safe_name
 
-    # Validasi bahwa parent target berada di dalam base_dest_dir
-    if not is_subpath(dest.parent, base_dest_dir):
-        log_err(f"Path traversal detected: {dest}")
-        sys.exit(1)
+        # Validasi bahwa parent target berada di dalam base_dest_dir
+        if not is_subpath(dest.parent, base_dest_dir):
+            log_err(f"Path traversal detected: {dest}")
+            sys.exit(1)
 
-    if not confirm_overwrite(dest, force=force):
-        log_warn(t("cancelled_by_user"))
-        sys.exit(1)
+        if not confirm_overwrite(dest, force=force):
+            log_warn(t("cancelled_by_user"))
+            sys.exit(1)
 
-    # Hapus symlink lama pada lokasi tujuan sebelum menulis
-    if os.path.islink(dest):
-        log_warn(f"Target '{dest.name}' is an existing symlink. Removing before restoring...")
-        dest.unlink()
-
-    if is_dir:
-        if dest.exists() and not dest.is_dir():
+        # Hapus symlink lama pada lokasi tujuan sebelum menulis
+        if os.path.islink(dest):
+            log_warn(f"Target '{dest.name}' is an existing symlink. Removing before restoring...")
             dest.unlink()
-        dest.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_zip = Path(tmpdir) / "restored.zip"
-            tmp_zip.write_bytes(dec_bytes)
+
+        if is_dir:
+            if dest.exists() and not dest.is_dir():
+                dest.unlink()
+            dest.mkdir(parents=True, exist_ok=True)
             if not ui_on():
                 log_info(t("extracting_folder", dest=f"{C.BOLD}{dest}{C.RESET}"))
             with step(t("ui_extracting"), plain=False):
-                extract_zip_faithful(tmp_zip, dest)
-    else:
-        if dest.is_dir():
-            log_err(f"Tujuan '{dest}' adalah direktori yang sudah ada; tidak dapat ditimpa oleh file tunggal.")
-            sys.exit(1)
-        # Tulis secara atomik dengan izin ketat 0600 (memutus hardlink lama secara aman)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp_file = dest.parent / f".tmp_{secrets.token_hex(6)}"
-        fd = os.open(str(tmp_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            with open(fd, "wb", closefd=False) as fp:
-                fp.write(dec_bytes)
-                fp.flush()
-                os.fsync(fd)
-            os.replace(tmp_file, dest)
-        finally:
-            os.close(fd)
-            if tmp_file.exists():
-                try:
-                    tmp_file.unlink()
-                except OSError:
-                    pass
-        log_info(t("writing_file_mode", dest=f"{C.BOLD}{dest}{C.RESET}"))
+                extract_zip_faithful(staging, dest)
+        else:
+            if dest.is_dir():
+                log_err(f"Tujuan '{dest}' adalah direktori yang sudah ada; tidak dapat ditimpa oleh file tunggal.")
+                sys.exit(1)
+            # Tulis secara atomik dengan izin ketat 0600 (memutus hardlink lama secara aman)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp_file = dest.parent / f".tmp_{secrets.token_hex(6)}"
+            fd = os.open(str(tmp_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with open(fd, "wb", closefd=False) as fp:
+                    shutil.copyfileobj(staging, fp, length=CHUNK)
+                    fp.flush()
+                    os.fsync(fd)
+                os.replace(tmp_file, dest)
+            finally:
+                os.close(fd)
+                if tmp_file.exists():
+                    try:
+                        tmp_file.unlink()
+                    except OSError:
+                        pass
+            log_info(t("writing_file_mode", dest=f"{C.BOLD}{dest}{C.RESET}"))
 
-    log_done(t("decrypt_success", dest=f"{C.BOLD}{C.GREEN}{dest}{C.RESET}"))
+        log_done(t("decrypt_success", dest=f"{C.BOLD}{C.GREEN}{dest}{C.RESET}"))
 
 
 def cmd_list():
@@ -1651,61 +1694,57 @@ def cmd_download(item_id_or_label, dest_dir=".", force=False, conn_override=None
             log_err(t("download_file_missing"))
             sys.exit(1)
 
-        with open(enc_file, "rb") as f:
-            enc_data = f.read()
-
-        try:
-            with step(t("decrypting_with_key")):
-                dec_bytes, extracted_label = decrypt_data(enc_data, key)
-                if extracted_label != label:
-                    raise ValueError("Mismatch label tag")
-        except InvalidTag:
-            log_err(t("decrypt_invalid_tag"))
-            sys.exit(1)
-        except Exception as e:
-            log_err(t("decrypt_err", err=e))
-            sys.exit(1)
-
-        if not confirm_overwrite(dest, force=force):
-            log_warn(t("cancelled_by_user"))
-            sys.exit(1)
-
-        if os.path.islink(dest):
-            log_warn(f"Target '{dest.name}' is an existing symlink. Removing before restoring...")
-            dest.unlink()
-
-        if is_dir:
-            if dest.exists() and not dest.is_dir():
-                dest.unlink()
-            dest.mkdir(parents=True, exist_ok=True)
-            decrypted_zip = tmp / "restored.zip"
-            decrypted_zip.write_bytes(dec_bytes)
-            with step(t("ui_extracting"), plain=False):
-                extract_zip_faithful(decrypted_zip, dest)
-        else:
-            if dest.is_dir():
-                log_err(f"Tujuan '{dest}' adalah direktori yang sudah ada; tidak dapat ditimpa oleh file tunggal.")
-                sys.exit(1)
-            # Tulis secara atomik dengan izin ketat 0600 (memutus hardlink lama dengan aman)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            tmp_file = dest.parent / f".tmp_{secrets.token_hex(6)}"
-            fd = os.open(str(tmp_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with tempfile.TemporaryFile() as staging:
             try:
-                with open(fd, "wb", closefd=False) as fp:
-                    fp.write(dec_bytes)
-                    fp.flush()
-                    os.fsync(fd)
-                os.replace(tmp_file, dest)
-            finally:
-                os.close(fd)
-                if tmp_file.exists():
-                    try:
-                        tmp_file.unlink()
-                    except OSError:
-                        pass
-            log_info(t("writing_file_mode", dest=f"{C.BOLD}{dest}{C.RESET}"))
+                with step(t("decrypting_with_key")):
+                    extracted_label = decrypt_path(enc_file, key, staging)
+                    if extracted_label != label:
+                        raise ValueError("Mismatch label tag")
+            except InvalidTag:
+                log_err(t("decrypt_invalid_tag"))
+                sys.exit(1)
+            except Exception as e:
+                log_err(t("decrypt_err", err=e))
+                sys.exit(1)
 
-        log_done(t("restore_success", dest=f"{C.BOLD}{C.GREEN}{dest}{C.RESET}"))
+            if not confirm_overwrite(dest, force=force):
+                log_warn(t("cancelled_by_user"))
+                sys.exit(1)
+
+            if os.path.islink(dest):
+                log_warn(f"Target '{dest.name}' is an existing symlink. Removing before restoring...")
+                dest.unlink()
+
+            if is_dir:
+                if dest.exists() and not dest.is_dir():
+                    dest.unlink()
+                dest.mkdir(parents=True, exist_ok=True)
+                with step(t("ui_extracting"), plain=False):
+                    extract_zip_faithful(staging, dest)
+            else:
+                if dest.is_dir():
+                    log_err(f"Tujuan '{dest}' adalah direktori yang sudah ada; tidak dapat ditimpa oleh file tunggal.")
+                    sys.exit(1)
+                # Tulis secara atomik dengan izin ketat 0600 (memutus hardlink lama dengan aman)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                tmp_file = dest.parent / f".tmp_{secrets.token_hex(6)}"
+                fd = os.open(str(tmp_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    with open(fd, "wb", closefd=False) as fp:
+                        shutil.copyfileobj(staging, fp, length=CHUNK)
+                        fp.flush()
+                        os.fsync(fd)
+                    os.replace(tmp_file, dest)
+                finally:
+                    os.close(fd)
+                    if tmp_file.exists():
+                        try:
+                            tmp_file.unlink()
+                        except OSError:
+                            pass
+                log_info(t("writing_file_mode", dest=f"{C.BOLD}{dest}{C.RESET}"))
+
+            log_done(t("restore_success", dest=f"{C.BOLD}{C.GREEN}{dest}{C.RESET}"))
 
 
 def cmd_export_keys(out_path=None, conn_override=None):
@@ -2049,7 +2088,7 @@ class GdeMCPServer:
                 "jsonrpc": "2.0",
                 "id": msg_id,
                 "result": {
-                    "tools": self.TOOLS
+                    "tools": [tool for tool in self.TOOLS if self._allowed(tool["name"])]
                 }
             }
 
@@ -2109,9 +2148,16 @@ class GdeMCPServer:
                 }
             }
 
+    def _allowed(self, name):
+        if self.readonly:
+            return name in ("gde_list", "gde_status")
+        if name == "gde_export_keys":
+            return os.getenv("GDE_MCP_ALLOW_EXPORT", "").strip().lower() in ("1", "yes", "true")
+        return True
+
     def _dispatch_tool(self, name: str, args: dict, conn_override=None):
-        if self.readonly and name in ("gde_encrypt", "gde_decrypt", "gde_download", "gde_import_keys"):
-            raise PermissionError(f"GDE MCP Server is running in read-only mode. Mutation tool '{name}' is blocked.")
+        if not self._allowed(name):
+            raise PermissionError(f"Tool '{name}' blocked by MCP policy (readonly={self.readonly}).")
 
         if name == "gde_encrypt":
             path = args.get("path")
@@ -2146,8 +2192,6 @@ class GdeMCPServer:
             return self._tool_status(conn_override=conn_override)
 
         elif name == "gde_export_keys":
-            if os.environ.get("GDE_MCP_ALLOW_EXPORT", "1").lower() in ("0", "false", "no"):
-                raise PermissionError("Key export via MCP is disabled by configuration (GDE_MCP_ALLOW_EXPORT=0).")
             out_path = args.get("out_path")
             return self._tool_export_keys(out_path=out_path, conn_override=conn_override)
 
@@ -2200,15 +2244,7 @@ class GdeMCPServer:
             if is_dir:
                 zip_path = tmp / "data.zip"
                 unreadable_items, special_files = compress_directory(target, zip_path)
-                with open(zip_path, "rb") as f:
-                    raw_bytes = f.read()
-            else:
-                with open(target, "rb") as f:
-                    raw_bytes = f.read()
-
-            enc_bytes, key = encrypt_data(raw_bytes, label)
-            with open(temp_enc, "wb") as f:
-                f.write(enc_bytes)
+            key = encrypt_path(zip_path if is_dir else target, temp_enc, label)
 
             created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -2216,18 +2252,6 @@ class GdeMCPServer:
                 out_enc = Path.cwd() / f"{target.name}.enc"
                 if out_enc.exists() and not force:
                     out_enc = Path.cwd() / f"{target.name}.{secrets.token_hex(4)}.enc"
-
-                old_label = None
-                if out_enc.exists() and not os.path.islink(out_enc):
-                    try:
-                        with open(out_enc, "rb") as old_fp:
-                            old_header = old_fp.read(260)
-                            if len(old_header) >= 5 and old_header[:4] in (MAGIC_GDE, MAGIC_EGD):
-                                l_len = old_header[4]
-                                if len(old_header) >= 5 + l_len:
-                                    old_label = old_header[5:5 + l_len].decode("utf-8", errors="ignore")
-                    except Exception:
-                        pass
 
                 conn.execute(
                     """INSERT INTO vault (label, original_name, original_path, is_dir, size_bytes, enc_key, drive_file_id, created_at)
@@ -2238,9 +2262,6 @@ class GdeMCPServer:
 
                 try:
                     atomic_copy_file(temp_enc, out_enc, mode=0o644)
-                    if old_label and old_label != label:
-                        conn.execute("DELETE FROM vault WHERE label = ? AND drive_file_id IS NULL", (old_label,))
-                        conn.commit()
                 except Exception as e:
                     conn.execute("DELETE FROM vault WHERE label = ?", (label,))
                     conn.commit()
@@ -2330,7 +2351,7 @@ class GdeMCPServer:
             raise PermissionError(f"Access to encrypted file '{enc_path}' is restricted for MCP security.")
 
         with open(enc_path, "rb") as f:
-            enc_data = f.read()
+            enc_data = f.read(288)
 
         if len(enc_data) < 5:
             raise ValueError("File format invalid (too short).")
@@ -2368,66 +2389,64 @@ class GdeMCPServer:
         else:
             raise ValueError(f"Key for label '{label}' not found in vault. Provide 'key_hex' parameter.")
 
-        dec_bytes, extracted_label = decrypt_data(enc_data, key)
-        if extracted_label != label:
-            raise ValueError("Label mismatch tag")
+        with tempfile.TemporaryFile() as staging:
+            extracted_label = decrypt_path(enc_path, key, staging)
+            if extracted_label != label:
+                raise ValueError("Label mismatch tag")
 
-        safe_name = Path(name).name
-        if not safe_name or safe_name in (".", ".."):
-            safe_name = f"{label}.restored"
+            safe_name = Path(name).name
+            if not safe_name or safe_name in (".", ".."):
+                safe_name = f"{label}.restored"
 
-        base_dest_dir = Path(dest_dir).resolve()
-        if not is_safe_mcp_path(base_dest_dir):
-            raise PermissionError(f"Access to destination directory '{base_dest_dir}' is restricted for MCP security.")
+            base_dest_dir = Path(dest_dir).resolve()
+            if not is_safe_mcp_path(base_dest_dir):
+                raise PermissionError(f"Access to destination directory '{base_dest_dir}' is restricted for MCP security.")
 
-        dest = base_dest_dir / safe_name
-        if not is_subpath(dest.parent, base_dest_dir):
-            raise ValueError(f"Path traversal detected: {dest}")
+            dest = base_dest_dir / safe_name
+            if not is_subpath(dest.parent, base_dest_dir):
+                raise ValueError(f"Path traversal detected: {dest}")
 
-        if not is_safe_mcp_path(dest):
-            raise PermissionError(f"Access to destination path '{dest}' is restricted for MCP security.")
+            if not is_safe_mcp_path(dest):
+                raise PermissionError(f"Access to destination path '{dest}' is restricted for MCP security.")
 
-        if (dest.exists() or os.path.islink(dest)) and not force:
-            raise FileExistsError(f"Destination '{dest}' already exists and force=False. Set force=True to overwrite.")
+            if (dest.exists() or os.path.islink(dest)) and not force:
+                raise FileExistsError(f"Destination '{dest}' already exists and force=False. Set force=True to overwrite.")
 
-        if os.path.islink(dest):
-            dest.unlink()
-
-        if is_dir:
-            if dest.exists() and not dest.is_dir():
+            if os.path.islink(dest):
                 dest.unlink()
-            dest.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory() as tmpdir:
-                tmp_zip = Path(tmpdir) / "restored.zip"
-                tmp_zip.write_bytes(dec_bytes)
-                extract_zip_faithful(tmp_zip, dest)
-        else:
-            if dest.is_dir():
-                raise IsADirectoryError(f"Destination '{dest}' is an existing directory and cannot be overwritten by a single file.")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            tmp_file = dest.parent / f".tmp_{secrets.token_hex(6)}"
-            fd = os.open(str(tmp_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                with open(fd, "wb", closefd=False) as fp:
-                    fp.write(dec_bytes)
-                    fp.flush()
-                    os.fsync(fd)
-                os.replace(tmp_file, dest)
-            finally:
-                os.close(fd)
-                if tmp_file.exists():
-                    try:
-                        tmp_file.unlink()
-                    except OSError:
-                        pass
 
-        return {
-            "status": "success",
-            "label": label,
-            "original_name": safe_name,
-            "restored_path": str(dest),
-            "is_dir": bool(is_dir)
-        }
+            if is_dir:
+                if dest.exists() and not dest.is_dir():
+                    dest.unlink()
+                dest.mkdir(parents=True, exist_ok=True)
+                extract_zip_faithful(staging, dest)
+            else:
+                if dest.is_dir():
+                    raise IsADirectoryError(f"Destination '{dest}' is an existing directory and cannot be overwritten by a single file.")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                tmp_file = dest.parent / f".tmp_{secrets.token_hex(6)}"
+                fd = os.open(str(tmp_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    with open(fd, "wb", closefd=False) as fp:
+                        shutil.copyfileobj(staging, fp, length=CHUNK)
+                        fp.flush()
+                        os.fsync(fd)
+                    os.replace(tmp_file, dest)
+                finally:
+                    os.close(fd)
+                    if tmp_file.exists():
+                        try:
+                            tmp_file.unlink()
+                        except OSError:
+                            pass
+
+            return {
+                "status": "success",
+                "label": label,
+                "original_name": safe_name,
+                "restored_path": str(dest),
+                "is_dir": bool(is_dir)
+            }
 
     def _tool_list(self, conn_override=None):
         conn = conn_override or init_db()
@@ -2520,42 +2539,38 @@ class GdeMCPServer:
             if not enc_file.exists():
                 raise FileNotFoundError("Downloaded file was not created.")
 
-            with open(enc_file, "rb") as f:
-                enc_data = f.read()
+            with tempfile.TemporaryFile() as staging:
+                extracted_label = decrypt_path(enc_file, key, staging)
+                if extracted_label != label:
+                    raise ValueError("Mismatch label tag")
 
-            dec_bytes, extracted_label = decrypt_data(enc_data, key)
-            if extracted_label != label:
-                raise ValueError("Mismatch label tag")
-
-            if os.path.islink(dest):
-                dest.unlink()
-
-            if is_dir:
-                if dest.exists() and not dest.is_dir():
+                if os.path.islink(dest):
                     dest.unlink()
-                dest.mkdir(parents=True, exist_ok=True)
-                decrypted_zip = tmp / "restored.zip"
-                decrypted_zip.write_bytes(dec_bytes)
-                extract_zip_faithful(decrypted_zip, dest)
-            else:
-                if dest.is_dir():
-                    raise IsADirectoryError(f"Destination '{dest}' is an existing directory and cannot be overwritten by a single file.")
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                tmp_file = dest.parent / f".tmp_{secrets.token_hex(6)}"
-                fd = os.open(str(tmp_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                try:
-                    with open(fd, "wb", closefd=False) as fp:
-                        fp.write(dec_bytes)
-                        fp.flush()
-                        os.fsync(fd)
-                    os.replace(tmp_file, dest)
-                finally:
-                    os.close(fd)
-                    if tmp_file.exists():
-                        try:
-                            tmp_file.unlink()
-                        except OSError:
-                            pass
+
+                if is_dir:
+                    if dest.exists() and not dest.is_dir():
+                        dest.unlink()
+                    dest.mkdir(parents=True, exist_ok=True)
+                    extract_zip_faithful(staging, dest)
+                else:
+                    if dest.is_dir():
+                        raise IsADirectoryError(f"Destination '{dest}' is an existing directory and cannot be overwritten by a single file.")
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_file = dest.parent / f".tmp_{secrets.token_hex(6)}"
+                    fd = os.open(str(tmp_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    try:
+                        with open(fd, "wb", closefd=False) as fp:
+                            shutil.copyfileobj(staging, fp, length=CHUNK)
+                            fp.flush()
+                            os.fsync(fd)
+                        os.replace(tmp_file, dest)
+                    finally:
+                        os.close(fd)
+                        if tmp_file.exists():
+                            try:
+                                tmp_file.unlink()
+                            except OSError:
+                                pass
 
         return {
             "status": "success",
@@ -3063,7 +3078,7 @@ def self_test():
         # 11c. MCP tools/list
         tools_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, conn_override=test_conn)
         tool_names = [t["name"] for t in tools_res.get("result", {}).get("tools", [])]
-        for expected_tool in ["gde_encrypt", "gde_decrypt", "gde_list", "gde_download", "gde_status", "gde_export_keys", "gde_import_keys"]:
+        for expected_tool in ("gde_encrypt", "gde_decrypt", "gde_list", "gde_download", "gde_status", "gde_import_keys"):
             if expected_tool not in tool_names:
                 raise RuntimeError(f"MCP tool '{expected_tool}' missing from tools/list")
 

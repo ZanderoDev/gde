@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-set -e
+# SPDX-FileCopyrightText: 2026 Zandero
+# SPDX-License-Identifier: AGPL-3.0-only
+set -eu
+umask 077
 
 # ANSI Colors
 BOLD="\033[1m"
@@ -55,10 +58,6 @@ if [ -z "$SELECTED_LANG" ]; then
         fi
     fi
 fi
-
-# Save selected language preference
-echo "{\"lang\": \"$SELECTED_LANG\"}" > "$CONFIG_FILE"
-chmod 600 "$CONFIG_FILE"
 
 # Define bilingual messages
 if [ "$SELECTED_LANG" = "en" ]; then
@@ -144,39 +143,32 @@ else
     printf "${GREEN}[+] $MSG_NPX_DETECTED${RESET}\n" "$NPX_VER"
 fi
 
-# 3. Check / Install Python Cryptography
-echo -e "${CYAN}[*] $MSG_CHECK_CRYPTO${RESET}"
-if ! python3 -c "from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305" &>/dev/null; then
-    echo -e "${YELLOW}[*] $MSG_INSTALL_CRYPTO${RESET}"
-    pip3 install --user cryptography || pip install --user cryptography || pip3 install cryptography --break-system-packages
-fi
-echo -e "${GREEN}[+] $MSG_CRYPTO_READY${RESET}"
-
-# 3b. Optional: Rich (modern UI). Non-fatal: GDE falls back to plain text without it.
-echo -e "${CYAN}[*] $MSG_CHECK_RICH${RESET}"
-if ! python3 -c "import rich" &>/dev/null; then
-    pip3 install --user rich &>/dev/null || pip install --user rich &>/dev/null || pip3 install rich --break-system-packages &>/dev/null || true
-fi
-if python3 -c "import rich" &>/dev/null; then
-    echo -e "${GREEN}[+] $MSG_RICH_READY${RESET}"
-else
-    echo -e "${YELLOW}[!] $MSG_RICH_SKIP${RESET}"
-fi
-
-# 4. Install gde binary
+# Install only inside a dedicated virtual environment.
+APP="$HOME/.local/share/gde"
 INSTALL_DIR="$HOME/.local/bin"
-mkdir -p "$INSTALL_DIR"
+SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gde"
+mkdir -p "$APP" "$INSTALL_DIR"
+test -f "$SRC" || { printf "$MSG_NO_SCRIPT\n" "$SRC"; exit 1; }
+python3 -m venv "$APP/venv"
+PY="$APP/venv/bin/python"
+"$PY" -m pip install 'cryptography>=41.0.0' 'pycryptodomex>=3.20'
+"$PY" -m pip install 'rich>=13.0.0' || echo "$MSG_RICH_SKIP"
+echo "$MSG_RUN_TEST"
+"$PY" "$SRC" --lang "$SELECTED_LANG" test
 
-SCRIPT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gde"
-if [ ! -f "$SCRIPT_SRC" ]; then
-    printf "${RED}[-] $MSG_NO_SCRIPT${RESET}\n" "$SCRIPT_SRC"
-    exit 1
-fi
-
-printf "${CYAN}[*] $MSG_INSTALLING_BIN${RESET}\n" "$INSTALL_DIR"
-cp "$SCRIPT_SRC" "$INSTALL_DIR/gde"
-chmod +x "$INSTALL_DIR/gde"
-ln -sf "$INSTALL_DIR/gde" "$INSTALL_DIR/egd"
+stage=$(mktemp -d "$INSTALL_DIR/.gde.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+cp "$SRC" "$stage/source"
+cat > "$stage/gde" <<'SH'
+#!/bin/sh
+exec "$HOME/.local/share/gde/venv/bin/python" "$HOME/.local/share/gde/gde" "$@"
+SH
+chmod 755 "$stage/gde"
+ln -s gde "$stage/egd"
+mv -f "$stage/source" "$APP/gde"
+mv -f "$stage/gde" "$INSTALL_DIR/gde"
+mv -f "$stage/egd" "$INSTALL_DIR/egd"
+"$INSTALL_DIR/gde" set-lang "$SELECTED_LANG"
 
 # 5. Check PATH
 if [[ ":$PATH:" != *":$INSTALL_DIR:"* ]]; then
@@ -184,10 +176,6 @@ if [[ ":$PATH:" != *":$INSTALL_DIR:"* ]]; then
     echo -e "${YELLOW}    $MSG_PATH_HINT${RESET}"
     echo -e "    ${BOLD}export PATH=\"\$HOME/.local/bin:\$PATH\"${RESET}"
 fi
-
-# 6. Run Self Test
-echo -e "${CYAN}[*] $MSG_RUN_TEST${RESET}"
-"$INSTALL_DIR/gde" test
 
 # 7. Check GDrive MCP config
 MCP_CONFIG_DIR="$HOME/.config/google-drive-mcp"
@@ -198,7 +186,7 @@ if [ -f "$MCP_CONFIG_DIR/gcp-oauth.keys.json" ]; then
         echo -e "${GREEN}[+] $MSG_TOKEN_FOUND${RESET}"
     else
         echo -e "${YELLOW}[!] $MSG_TOKEN_MISSING${RESET}"
-        echo -e "    ${BOLD}npx -y @piotr-agier/google-drive-mcp auth${RESET}"
+        echo -e "    ${BOLD}npx -y @piotr-agier/google-drive-mcp@2.15.0 auth${RESET}"
     fi
 else
     echo -e "${YELLOW}[!] $MSG_NO_GCP${RESET}"
