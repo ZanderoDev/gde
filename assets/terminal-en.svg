@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 912 240" width="912" height="240">
+<title>gde --local demo.txt</title>
+<rect width="912" height="240" rx="14" fill="#0b1323"/>
+<g font-family="monospace" font-size="19" fill="#e2e8f0">
+<text x="34" y="42"><tspan fill="#2dd4bf">~/backup $ </tspan><tspan x="164" font-weight="bold">gde</tspan> <tspan x="210" fill="#67e8f9">--local</tspan><tspan x="302">demo.txt</tspan></text>
+<path d="M30 65H882" stroke="#30445b"/>
+<path d="M35 86V168" stroke="#22d3ee" stroke-width="3"/>
+<g fill="#9fb4cd"><text x="55" y="100">Output file</text><text x="55" y="132">Encrypted size</text><text x="55" y="164">Vault</text></g>
+<text x="304" y="100" fill="#5eead4">~/backup/demo.txt.enc</text>
+<text x="304" y="132">59 B</text>
+<text x="304" y="164">~/.config/gde/vault.db</text>
+<text x="34" y="211" fill="#94a3b8">› To restore locally: <tspan fill="#f8fafc">gde decrypt demo.txt.enc</tspan></text>
+</g></svg>

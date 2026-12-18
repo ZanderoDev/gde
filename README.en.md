@@ -2,12 +2,27 @@
   <img src="assets/banner.svg" alt="GDE Banner" width="100%">
 </p>
 
-[Bahasa Indonesia](README.md) · [AGPL-3.0-only license](LICENSE)
+<p align="center">
+  <a href="LICENSE"><img alt="AGPL-3.0-only" src="https://img.shields.io/badge/license-AGPL--3.0--only-0e7490?style=flat-square"></a>
+  <img alt="Linux and macOS" src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-334155?style=flat-square">
+  <img alt="Python 3" src="https://img.shields.io/badge/Python-3-2563eb?style=flat-square">
+  <img alt="MCP stdio" src="https://img.shields.io/badge/MCP-stdio-047857?style=flat-square">
+</p>
 
-# GDE · Google Drive Encryption
+<p align="center"><a href="README.md">Bahasa Indonesia</a> &nbsp; / &nbsp; <strong>English</strong></p>
 
-Encrypt files or folders on Linux and macOS. **`gde --local PATH` saves locally. `gde PATH` attempts a Google Drive upload.** Both store keys on this computer.
+<p align="center"><a href="#local-installation">Install</a> &nbsp; · &nbsp; <a href="#test-recovery-without-google">Test restore</a> &nbsp; · &nbsp; <a href="#keys-and-migration">Keys</a> &nbsp; · &nbsp; <a href="#google-drive-optional">Drive</a> &nbsp; · &nbsp; <a href="#agent-mcp-optional">MCP</a> &nbsp; · &nbsp; <a href="#updates-and-troubleshooting">Update</a></p>
 
+# Encrypt on your device. Save locally or to Drive.
+
+GDE creates a new key for each backup and keeps it in a local vault. When you choose Google Drive, GDE uploads the encrypted archive under a random label. The original name stays on your device.
+
+| Destination | Command | Result |
+|---|---|---|
+| **Local** | `gde --local demo.txt` | `./demo.txt.enc` |
+| **Google Drive** | `gde demo.txt` | `gde_<label>.enc` |
+
+> [!IMPORTANT]
 > **Before deleting originals**, test recovery and store a separate key backup. The `.enc` file alone cannot recover your data without its matching key.
 
 ## Local installation
@@ -38,6 +53,8 @@ The installer runs tests before replacing `gde` and `egd` in `~/.local/bin`. GDE
   cmp ../demo.txt demo.txt && echo OK
 )
 ```
+
+![Example local encryption output](assets/terminal-en.svg)
 
 `OK` means the bytes match. This adds one vault entry. CLI encryption and restore output go to the **current working directory**. Work outside the source folder to avoid including previous backups in the next one.
 
@@ -83,6 +100,15 @@ Each local cycle creates `name.YYYYMMDD_HHMMSS.random.enc`. The `name.enc` link 
 
 ## Architecture and limits
 
+```mermaid
+flowchart TD
+    A["File or folder"] --> B["Local encryption"]
+    B -->|"Key and metadata"| V[("vault.db")]
+    B -->|"Encrypted archive"| C["GDE1 · .enc"]
+    C -->|"--local"| D["Local disk"]
+    C -->|"MCP"| G["Google Drive"]
+```
+
 Single files are processed directly. Folders become temporary ZIPs preserving symlinks, empty directories and Unix modes. The installer includes PyCryptodomex for 1 MiB chunks. Recovery requires disk space for temporary plaintext. GDE verifies the tag before writing to the destination. Legacy installs with only `cryptography` still load the full payload into RAM.
 
 Each output uses ChaCha20-Poly1305 with a random 32-byte key and the label as AAD. Sizes below are bytes. The reader also accepts `EGD1`.
@@ -117,6 +143,8 @@ git pull --ff-only
 bash install.sh
 gde test
 ```
+
+### Troubleshooting
 
 - **Exit 2** · A one-shot backup skipped items. Inspect warnings. `--allow-partial` changes the status to 0 without recovering missing items.
 - **Upload failure** · The CLI attempts to save a local `.enc` and exits with code 1. Check both disk and Drive before retrying. A present `tokens.json` only indicates a token file exists. `gde test` does not verify OAuth.

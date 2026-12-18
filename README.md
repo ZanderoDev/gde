@@ -2,12 +2,27 @@
   <img src="assets/banner.svg" alt="GDE Banner" width="100%">
 </p>
 
-[English](README.en.md) · [Lisensi AGPL-3.0-only](LICENSE)
+<p align="center">
+  <a href="LICENSE"><img alt="AGPL-3.0-only" src="https://img.shields.io/badge/license-AGPL--3.0--only-0e7490?style=flat-square"></a>
+  <img alt="Linux and macOS" src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-334155?style=flat-square">
+  <img alt="Python 3" src="https://img.shields.io/badge/Python-3-2563eb?style=flat-square">
+  <img alt="MCP stdio" src="https://img.shields.io/badge/MCP-stdio-047857?style=flat-square">
+</p>
 
-# GDE · Google Drive Encryption
+<p align="center"><strong>Bahasa Indonesia</strong> &nbsp; / &nbsp; <a href="README.en.md">English</a></p>
 
-Enkripsi file atau folder di Linux dan macOS. **`gde --local PATH` menyimpan hasil di komputer. `gde PATH` mencoba mengunggahnya ke Google Drive.** Keduanya menyimpan kunci di komputer ini.
+<p align="center"><a href="#instalasi-lokal">Instalasi</a> &nbsp; · &nbsp; <a href="#uji-pemulihan-tanpa-google">Uji restore</a> &nbsp; · &nbsp; <a href="#kunci-dan-migrasi">Kunci</a> &nbsp; · &nbsp; <a href="#google-drive-opsional">Drive</a> &nbsp; · &nbsp; <a href="#mcp-untuk-agen-opsional">MCP</a> &nbsp; · &nbsp; <a href="#update-dan-diagnosis">Update</a></p>
 
+# Enkripsi di perangkatmu. Simpan lokal atau di Drive.
+
+GDE membuat kunci baru untuk setiap backup dan menyimpannya di vault lokal. Saat kamu memilih Google Drive, GDE mengunggah arsip terenkripsi dengan label acak. Nama asli tetap di perangkatmu.
+
+| Tujuan | Perintah | Hasil |
+|---|---|---|
+| **Lokal** | `gde --local demo.txt` | `./demo.txt.enc` |
+| **Google Drive** | `gde demo.txt` | `gde_<label>.enc` |
+
+> [!IMPORTANT]
 > **Sebelum menghapus sumber**, uji pemulihan dan simpan salinan kunci terpisah. Tanpa kunci yang sesuai, file `.enc` saja tidak cukup untuk memulihkan data.
 
 ## Instalasi lokal
@@ -38,6 +53,8 @@ Installer menjalankan tes sebelum mengganti perintah `gde` dan `egd` di `~/.loca
   cmp ../demo.txt demo.txt && echo OK
 )
 ```
+
+![Contoh hasil enkripsi lokal](assets/terminal-id.svg)
 
 `OK` berarti isi identik. Tes ini menambah satu entri vault. Hasil enkripsi dan pemulihan CLI masuk ke **direktori kerja saat ini**. Jalankan dari luar folder sumber agar backup berikutnya tidak menyertakan backup sebelumnya.
 
@@ -83,6 +100,15 @@ Setiap siklus lokal membuat `nama.YYYYMMDD_HHMMSS.acak.enc`. Tautan `nama.enc` m
 
 ## Arsitektur dan batasan
 
+```mermaid
+flowchart TD
+    A["File atau folder"] --> B["Enkripsi lokal"]
+    B -->|"Kunci dan metadata"| V[("vault.db")]
+    B -->|"Arsip terenkripsi"| C["GDE1 · .enc"]
+    C -->|"--local"| D["Disk lokal"]
+    C -->|"MCP"| G["Google Drive"]
+```
+
 File tunggal diproses langsung. Folder menjadi ZIP sementara yang menyimpan symlink, direktori kosong dan mode Unix. Installer memasang PyCryptodomex untuk memproses data per blok 1 MiB. Pemulihan memerlukan ruang disk untuk salinan sementara yang belum terenkripsi. GDE memeriksa tag sebelum menulis hasil ke tujuan. Instalasi lama dengan `cryptography` saja masih membaca seluruh data ke RAM.
 
 Setiap hasil memakai ChaCha20-Poly1305 dengan kunci acak 32 byte dan label sebagai AAD. Format berikut memakai ukuran dalam byte. Pembaca juga menerima `EGD1`.
@@ -117,6 +143,8 @@ git pull --ff-only
 bash install.sh
 gde test
 ```
+
+### Jika backup bermasalah
 
 - **Exit 2** · Backup sekali jalan melewati item. Periksa peringatan. `--allow-partial` mengubah status menjadi 0 tanpa memulihkan item yang dilewati.
 - **Upload gagal** · CLI mencoba menyimpan `.enc` lokal dan keluar dengan kode 1. Cek file dan Drive sebelum mengulang. Keberadaan `tokens.json` hanya menunjukkan ada file token. `gde test` tidak memverifikasi OAuth.
