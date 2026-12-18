@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.svg" alt="GDE Banner" width="100%">
+</p>
+
 [English](README.en.md) · [Lisensi AGPL-3.0-only](LICENSE)
 
 # GDE · Google Drive Encryption
